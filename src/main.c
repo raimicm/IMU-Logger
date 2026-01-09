@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,6 +12,11 @@ typedef struct {
     float y;
     float z;
 } vec3f;
+
+typedef struct {
+    vec3f acc;     // acceleration
+    vec3f ang_vel; // angular velocity
+} IMU_msg;
 
 const int SCL_PIN = 32;
 const int SDA_PIN = 33;
@@ -30,6 +36,9 @@ const uint8_t MPU6050_GYRO_OUT = 0x43; // address of gyroscope out registers
 const float ACCEL_SENSITIVITY_FACTOR = 16384.0; // LSB/g
 const float GYRO_SENSITIVITY_FACTOR = 131.0;  // LSB/(degrees/s)
 
+QueueHandle_t IMU_msg_queue;
+const uint16_t dt = 50 / portTICK_PERIOD_MS; // ticks
+
 void init_MPU6050(i2c_master_dev_handle_t mpu6050_dev) {
     uint8_t write_buf[2] = {MPU6050_PWR_MGMT_1, 0};
     ESP_ERROR_CHECK(i2c_master_transmit(mpu6050_dev, write_buf, 2, -1));
@@ -47,7 +56,7 @@ void init_MPU6050(i2c_master_dev_handle_t mpu6050_dev) {
     ESP_ERROR_CHECK(i2c_master_transmit(mpu6050_dev, write_buf, 2, -1));
 }
 
-int read_MPU6050(i2c_master_dev_handle_t mpu6050_dev, vec3f *acceleration, vec3f *angular_velocity) {
+int read_MPU6050(i2c_master_dev_handle_t mpu6050_dev, IMU_msg *reading) {
     const size_t read_sz = 6;
 
     // Read accelerometer
@@ -65,9 +74,9 @@ int read_MPU6050(i2c_master_dev_handle_t mpu6050_dev, vec3f *acceleration, vec3f
     int16_t raw_y = (int16_t) ((read_buf[2] << 8) | read_buf[3]);
     int16_t raw_z = (int16_t) ((read_buf[4] << 8) | read_buf[5]);
 
-    acceleration->x = raw_x / ACCEL_SENSITIVITY_FACTOR;
-    acceleration->y = raw_y / ACCEL_SENSITIVITY_FACTOR;
-    acceleration->z = raw_z / ACCEL_SENSITIVITY_FACTOR;
+    reading->acc.x = raw_x / ACCEL_SENSITIVITY_FACTOR;
+    reading->acc.y = raw_y / ACCEL_SENSITIVITY_FACTOR;
+    reading->acc.z = raw_z / ACCEL_SENSITIVITY_FACTOR;
 
     // Read gyroscope
     write_buf = MPU6050_GYRO_OUT;
@@ -83,9 +92,9 @@ int read_MPU6050(i2c_master_dev_handle_t mpu6050_dev, vec3f *acceleration, vec3f
     raw_y = (int16_t) ((read_buf[2] << 8) | read_buf[3]);
     raw_z = (int16_t) ((read_buf[4] << 8) | read_buf[5]);
 
-    angular_velocity->x = raw_x / GYRO_SENSITIVITY_FACTOR;
-    angular_velocity->y = raw_y / GYRO_SENSITIVITY_FACTOR;
-    angular_velocity->z = raw_z / GYRO_SENSITIVITY_FACTOR;
+    reading->ang_vel.x = raw_x / GYRO_SENSITIVITY_FACTOR;
+    reading->ang_vel.y = raw_y / GYRO_SENSITIVITY_FACTOR;
+    reading->ang_vel.z = raw_z / GYRO_SENSITIVITY_FACTOR;
 
     return 0;
 }
@@ -121,21 +130,59 @@ void IMU_task(void *args) {
     init_MPU6050(mpu6050_dev);
 
     for (;;) {
-        vTaskDelay(500 / portTICK_PERIOD_MS);
+        vTaskDelay(dt);
 
-        vec3f acc, ang_vel;
-        int ret = read_MPU6050(mpu6050_dev, &acc, &ang_vel);
+        IMU_msg msg;
+        int ret = read_MPU6050(mpu6050_dev, &msg);
         if (ret) {
             continue; // read failed
         }
 
-        printf("Accelerometer: (%.3f, %.3f, %.3f)\n", acc.x, acc.y, acc.z);
-        printf("Gyroscope: (%.3f, %.3f, %.3f)\n", ang_vel.x, ang_vel.y, ang_vel.z);
+        if (xQueueSend(IMU_msg_queue, &msg, 0) != pdTRUE) {
+            printf("full\n");
+        }
+    }
+}
+
+void filter_task(void *args) {
+    double pitch = 0.0;
+    double roll = 0.0;
+    float alpha = 0.98;
+
+    for (;;) {
+        IMU_msg msg;
+        if (xQueueReceive(IMU_msg_queue, &msg, 0) == pdTRUE) {
+            vec3f acc = msg.acc;
+            vec3f ang_vel = msg.ang_vel;
+
+            // use complementary filter to approximate tilt angle around y-axis
+
+            // accelerometer part
+            double pitch_acc = atan2(acc.y, sqrt(acc.x*acc.x + acc.z*acc.z)) * 180 / 3.1459;
+            double roll_acc = -atan2(acc.x, sqrt(acc.y*acc.y + acc.z*acc.z)) * 180 / 3.1459;
+
+            // gyroscope part
+            double pitch_gyro = ang_vel.x * dt + pitch;
+            double roll_gyro = ang_vel.y * dt + roll;
+
+            // fuse accelerometer and gyroscope readings
+            pitch = (alpha * pitch_acc) + ((1 - alpha) * pitch_gyro);
+            roll = (alpha * roll_acc) + ((1 - alpha) * roll_gyro);
+
+            printf("Pitch: %f, Roll: %f\n", pitch, roll);
+        }
+        
+        vTaskDelay(dt);
     }
 }
 
 void app_main(void) {
+    IMU_msg_queue = xQueueCreate(4, sizeof(IMU_msg));
+
     TaskHandle_t imu_task_handle;
-    xTaskCreate(IMU_task, "IMU task", 8192, NULL, 3, &imu_task_handle);
+    xTaskCreate(IMU_task, "IMU task", 4096, NULL, 0, &imu_task_handle);
+
+    TaskHandle_t filter_task_handle;
+    xTaskCreate(filter_task, "Filter task", 4096, NULL, 0, &filter_task_handle);
 }
 
